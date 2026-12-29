@@ -64,6 +64,24 @@ python3 sort_photos.py \
   --mode copy
 ```
 
+### Efficient run for a large unsorted folder
+
+Wider time and distance gaps keep multi-day trips together, and a minimum cluster size stops a handful of stray shots from becoming their own event. Fewer events also means fewer requests to the Ollama model.
+
+This example uses Windows-style relative paths:
+
+```powershell
+python3 sort_photos.py --input ..\..\Pictures\Unsorted --output ..\..\Pictures\Sorted --model qwen2.5vl:3b --gap-hours 36 --gap-km 100 --min-cluster-size 5
+```
+
+| Setting | Effect |
+|---|---|
+| `--gap-hours 36` | Starts a new event only after a break of more than 36 hours (default: `12.0`). |
+| `--gap-km 100` | Starts a new event only when GPS-tagged photos are more than 100 km apart (default: `25.0`). |
+| `--min-cluster-size 5` | Requires at least 5 photos for a cluster to be its own event. |
+
+To tune these values quickly, add `--no-ai --dry-run` to preview the planned folders without calling the model or touching files. When the grouping looks right, remove both flags and run the command again.
+
 ### CLI Flags
 
 | Flag | Description |
@@ -73,6 +91,7 @@ python3 sort_photos.py \
 | `--no-recursive` | Only scan top-level files in each `--input` directory. |
 | `--gap-hours FLOAT` | Hours between photos to start a new event cluster (default: `12.0`). |
 | `--gap-km FLOAT` | Kilometers between GPS-tagged photos to start a new event cluster; `0` disables (default: `25.0`). |
+| `--min-cluster-size INT` | Minimum number of photos a cluster needs to be treated as its own event. |
 | `--fallback-mtime` | Use file modification time when EXIF date is missing (otherwise grouped into `unknown-date`). |
 | `--use-exiftool` | Prefer `exiftool` for metadata extraction when installed on `PATH`. |
 | `--geocode` | Opt-in reverse geocoding of cluster GPS centroids via OpenStreetMap Nominatim (makes network requests). |
