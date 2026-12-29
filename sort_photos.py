@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import importlib
 import io
 import json
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -116,8 +118,11 @@ DEFAULT_MODEL = "qwen2.5vl:3b"
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_GAP_HOURS = 12.0
 DEFAULT_GAP_KM = 25.0
+MAX_MERGE_GAP_DAYS = 7  # small clusters are never merged across a longer gap
 DEFAULT_MAX_SAMPLES = 4
 MAX_SAMPLE_EDGE = 768
+DEFAULT_RETRIES = 3
+RETRY_EDGES = (640, 512, 384)  # image size for the 1st, 2nd, 3rd+ retry
 
 RECOMMENDED_MODELS: list[dict[str, str]] = [
     {
@@ -478,6 +483,45 @@ def cluster_photos(
     return clusters
 
 
+def merge_small_clusters(
+    clusters: list[EventCluster],
+    min_size: int,
+    max_gap_days: float = MAX_MERGE_GAP_DAYS,
+) -> list[EventCluster]:
+    """Merge clusters smaller than min_size into the nearest neighbor in time.
+
+    Undated photos are left alone, as are small clusters with no neighbor
+    within max_gap_days.
+    """
+    if min_size <= 1:
+        return clusters
+
+    def is_dated(c: EventCluster) -> bool:
+        return all(p.taken_at is not None for p in c.photos)
+
+    groups = [list(c.photos) for c in clusters if is_dated(c)]
+    max_gap = max_gap_days * 86400
+
+    while True:
+        best = None  # (size, gap, left index of the pair to merge)
+        for i, group in enumerate(groups):
+            if len(group) >= min_size:
+                continue
+            for left in (i - 1, i):
+                if left < 0 or left + 1 >= len(groups):
+                    continue
+                gap = (groups[left + 1][0].taken_at - groups[left][-1].taken_at).total_seconds()
+                if gap <= max_gap and (best is None or (len(group), gap) < best[:2]):
+                    best = (len(group), gap, left)
+        if best is None:
+            break
+        left = best[2]
+        groups[left:left + 2] = [groups[left] + groups[left + 1]]
+
+    groups += [c.photos for c in clusters if not is_dated(c)]
+    return [EventCluster(cluster_id=i, photos=g) for i, g in enumerate(groups, 1)]
+
+
 def reverse_geocode_nominatim(
     lat: float,
     lon: float,
@@ -582,21 +626,69 @@ def deterministic_event_name(cluster: EventCluster) -> str:
     return sanitize_slug(f"{date_part}_event")
 
 
+class OllamaNamingError(Exception):
+    """Raised when every attempt to name a cluster with Ollama has failed."""
+
+
+def describe_ollama_error(exc: Exception) -> str:
+    """Turn an exception into a message that includes Ollama's own explanation."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            raw = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            raw = ""
+        try:
+            parsed = json.loads(raw)
+            detail = parsed.get("error", raw) if isinstance(parsed, dict) else raw
+        except json.JSONDecodeError:
+            detail = raw
+        if isinstance(detail, dict):
+            detail = detail.get("message") or json.dumps(detail)
+        return f"HTTP {exc.code} {exc.reason}: {detail or '(empty response body)'}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"Could not reach Ollama: {exc.reason}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def unload_ollama_model(
+    model: str,
+    ollama_url: str,
+    progress_cb: Callable[[str], None] | None = None,
+) -> None:
+    """Ask Ollama to unload the model, so the next request loads a fresh copy."""
+    req = urllib.request.Request(
+        ollama_url.rstrip("/") + "/api/generate",
+        data=json.dumps({"model": model, "keep_alive": 0}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        if progress_cb is not None:
+            progress_cb("    Unloaded the model; the next request will reload it.")
+        time.sleep(2)  # give Ollama a moment to shut the model process down
+    except (OSError, http.client.HTTPException) as exc:
+        if progress_cb is not None:
+            progress_cb(f"    Could not unload model: {describe_ollama_error(exc)}")
+
+
 def suggest_event_name_ollama(
     cluster: EventCluster,
     model: str = DEFAULT_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     max_samples: int = DEFAULT_MAX_SAMPLES,
     timeout: float = 120.0,
+    retries: int = DEFAULT_RETRIES,
+    num_ctx: int | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    num_gpu: int | None = None,
 ) -> str:
-    """Ask a local Ollama vision model for a short event name for the cluster."""
-    samples = select_representative_photos(cluster.photos, max_samples=max_samples)
-    encoded_images = [
-        b64 for p in samples if (b64 := encode_image_for_ollama(p.path)) is not None
-    ]
-    if not encoded_images:
-        return deterministic_event_name(cluster)
+    """Ask a local Ollama vision model for a short event name, retrying on failure.
 
+    Each retry sends fewer and smaller images. If Ollama reports a context
+    problem, the context window (num_ctx) is also increased.
+    """
     meta_lines = [f"Photo count: {len(cluster.photos)}"]
     if cluster.start_time and cluster.end_time:
         meta_lines.append(
@@ -618,37 +710,98 @@ def suggest_event_name_ollama(
         + "\n".join(meta_lines)
     )
 
-    payload = {
-        "model": model,
-        "stream": False,
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt,
-                "images": encoded_images,
-            }
-        ],
-    }
-
     endpoint = ollama_url.rstrip("/") + "/api/chat"
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    attempts = max(0, retries) + 1
+    sample_count = max_samples
+    max_edge = MAX_SAMPLE_EDGE
+    last_error = "unknown error"
 
-    content = ""
-    if isinstance(body, dict):
-        message = body.get("message")
-        if isinstance(message, dict):
-            content = str(message.get("content", ""))
-        elif "response" in body:
-            content = str(body.get("response", ""))
+    for attempt in range(1, attempts + 1):
+        samples = select_representative_photos(cluster.photos, max_samples=sample_count)
+        encoded_images = [
+            b64 for p in samples if (b64 := encode_image_for_ollama(p.path, max_edge)) is not None
+        ]
+        if not encoded_images:
+            # The sampled files may be unreadable; try the rest of the cluster.
+            for p in cluster.photos if max_samples > 0 else []:
+                b64 = encode_image_for_ollama(p.path, max_edge)
+                if b64 is not None:
+                    encoded_images = [b64]
+                    samples = [p]
+                    break
+        if not encoded_images:
+            return deterministic_event_name(cluster)
 
-    return sanitize_slug(content)
+        payload: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "messages": [{"role": "user", "content": prompt, "images": encoded_images}],
+        }
+        options: dict[str, Any] = {
+            "num_predict": 30,  # an album name only needs a few tokens
+            "temperature": 0.2 + 0.2 * (attempt - 1),  # vary each retry
+            "repeat_penalty": 1.1 + 0.1 * (attempt - 1),  # discourage loops
+        }
+        if num_ctx:
+            options["num_ctx"] = num_ctx
+        if num_gpu is not None:
+            options["num_gpu"] = num_gpu
+        payload["options"] = options
+
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        status = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = ""
+            if isinstance(body, dict):
+                message = body.get("message")
+                if isinstance(message, dict):
+                    content = str(message.get("content") or "")
+                elif "response" in body:
+                    content = str(body.get("response") or "")
+            slug = sanitize_slug(content)
+            if slug != "event":
+                return slug
+            # Empty or garbled text (e.g. "!!!!!") leaves nothing to name with.
+            last_error = f"Ollama returned an unusable name: {content[:200]!r}"
+            unload_ollama_model(model, ollama_url, progress_cb)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            status = getattr(exc, "code", None)
+            last_error = describe_ollama_error(exc)
+
+        if progress_cb is not None:
+            progress_cb(
+                f"  Attempt {attempt}/{attempts} failed "
+                f"[images={len(encoded_images)}, max_edge={max_edge}px, "
+                f"num_ctx={num_ctx or 'server default'}, "
+                f"files={', '.join(p.path.name for p in samples)}]\n"
+                f"    {last_error}"
+            )
+
+        # A looping model can stay broken for every later request: reload it.
+        if "token repeat limit" in last_error:
+            unload_ollama_model(model, ollama_url, progress_cb)
+
+        # 401/403/404 (e.g. model not pulled) will not be fixed by retrying.
+        if status in (401, 403, 404) or attempt == attempts:
+            break
+
+        lowered = last_error.lower()
+        if "memory" in lowered:
+            num_ctx = None
+        elif "context" in lowered:
+            num_ctx = min((num_ctx or 4096) * 2, max(16384, num_ctx or 0))
+        sample_count = min(sample_count, max(1, len(encoded_images) // 2))
+        max_edge = RETRY_EDGES[min(attempt - 1, len(RETRY_EDGES) - 1)]
+        time.sleep(min(2 ** (attempt - 1), 10))
+
+    raise OllamaNamingError(last_error)
 
 
 def resolve_collision(dest_path: Path, planned_targets: set[Path]) -> Path:
@@ -768,6 +921,10 @@ class SortConfig:
     dry_run: bool = False
     manifest_path: Path | None = None
     auto_install_heif: bool = True
+    retries: int = DEFAULT_RETRIES
+    num_ctx: int | None = None
+    num_gpu: int | None = None
+    min_cluster_size: int = 0
 
 
 def run_sort(
@@ -810,6 +967,7 @@ def run_sort(
     ]
 
     clusters = cluster_photos(photos, gap_hours=config.gap_hours, gap_km=config.gap_km)
+    clusters = merge_small_clusters(clusters, config.min_cluster_size)
     _log(f"Grouped into {len(clusters)} event cluster(s).")
 
     geocode_cache: dict[tuple[float, float], str | None] = {}
@@ -831,8 +989,12 @@ def run_sort(
                     model=config.model,
                     ollama_url=config.ollama_url,
                     max_samples=config.max_samples,
+                    retries=config.retries,
+                    num_ctx=config.num_ctx,
+                    num_gpu=config.num_gpu,
+                    progress_cb=_log,
                 )
-            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            except OllamaNamingError as exc:
                 _log(
                     f"Warning: Ollama naming failed for cluster {cluster.cluster_id} ({exc}); "
                     "falling back to deterministic name."
@@ -900,6 +1062,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Hours between photos to start a new event cluster (default: {DEFAULT_GAP_HOURS}).",
     )
     parser.add_argument(
+        "--min-cluster-size",
+        type=int,
+        default=0,
+        help=(
+            "Merge clusters with fewer photos than this into the nearest one in time, "
+            f"up to {MAX_MERGE_GAP_DAYS} days away (default: 0, off)."
+        ),
+    )
+    parser.add_argument(
         "--gap-km",
         type=float,
         default=DEFAULT_GAP_KM,
@@ -935,6 +1106,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_SAMPLES,
         help=f"Max representative photos sent per cluster to Ollama (default: {DEFAULT_MAX_SAMPLES}).",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRIES,
+        help=f"Retries per cluster if Ollama fails (default: {DEFAULT_RETRIES}).",
+    )
+    parser.add_argument(
+        "--num-ctx",
+        type=int,
+        help="Ollama context window size in tokens (default: server setting).",
+    )
+    parser.add_argument(
+        "--num-gpu",
+        type=int,
+        help="Model layers to offload to the GPU; 0 runs on CPU (default: server setting).",
     )
     parser.add_argument(
         "--no-ai",
@@ -987,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
         recursive=not args.no_recursive,
         gap_hours=args.gap_hours,
         gap_km=args.gap_km,
+        min_cluster_size=args.min_cluster_size,
         fallback_mtime=args.fallback_mtime,
         use_exiftool=args.use_exiftool,
         geocode=args.geocode,
@@ -998,6 +1186,9 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         manifest_path=args.manifest,
         auto_install_heif=not args.no_auto_install,
+        retries=args.retries,
+        num_ctx=args.num_ctx,
+        num_gpu=args.num_gpu,
     )
     run_sort(config, progress_cb=print)
     return 0
